@@ -112,6 +112,11 @@ bool ItlRtl8188E::init()
 	fRaSuccessStreak = 0;
 	fAvgRssi = -95;
 	fCurRxGain = 0x32;
+	fBssBcnRx = fLastBssBcnRx = 0;
+	fLastRxDataSnap = fLastRxMgmtSnap = fLastTxOkSnap = 0;
+	fBcnMissSec = fScanDeadSec = fTxHangSec = fTxDeadSec = 0;
+	fRecoverCooldown = 0;
+	fAutoRecoverCnt = 0;
 	return true;
 }
 
@@ -658,13 +663,22 @@ IOReturn ItlRtl8188E::enable(IONetworkInterface *interface)
 		fChip.macaddr[i] = b;
 	}
 
-	/* Reset state adaptasi rate/gain agar bersih pasca-resume */
+	/* Reset state adaptasi rate/gain & watchdog agar bersih pasca-resume */
 	fTxMcs = 7;
 	fRaTxCnt = 0;
 	fRaOkCnt = 0;
 	fRaRetryCnt = 0;
 	fRaSuccessStreak = 0;
 	fCurRxGain = 0;
+	fBcnMissSec = 0;
+	fScanDeadSec = 0;
+	fTxHangSec = 0;
+	fTxDeadSec = 0;
+	fRecoverCooldown = 0;
+	fLastBssBcnRx = fBssBcnRx;
+	fLastRxDataSnap = fRxData;
+	fLastRxMgmtSnap = fRxMgmt;
+	fLastTxOkSnap = fTxOk;
 
 	ifp->if_flags |= IFF_UP | IFF_RUNNING;
 	ifp->if_flags &= ~IFF_OACTIVE;
@@ -1137,6 +1151,12 @@ int ItlRtl8188E::newstateCb(struct ieee80211com *ic,
 			me->fRaRetryCnt = 0;
 			me->fRaSuccessStreak = 0;
 			me->fAvgRssi = -95;
+			me->fBcnMissSec = 0;
+			me->fTxHangSec = 0;
+			me->fTxDeadSec = 0;
+			me->fLastBssBcnRx = me->fBssBcnRx;
+			me->fLastRxDataSnap = me->fRxData;
+			me->fLastTxOkSnap = me->fTxOk;
 			rtwn_set_rx_gain_8188e(halRead, halWrite, me, 0x32);
 			uint8_t msr = R92C_MSR_NETTYPE_INFRA;
 			me->updateSlot(ic);
@@ -1228,6 +1248,12 @@ void ItlRtl8188E::updateRateAndGain(void)
 	fRaRetryCnt = 0;
 
 	if (txCnt >= 4) {
+		if (okCnt == 0) {
+			if (fTxDeadSec < 255)
+				fTxDeadSec++;
+		} else {
+			fTxDeadSec = 0;
+		}
 		uint8_t prevMcs = fTxMcs;
 		uint32_t failCnt = (txCnt > okCnt) ? (txCnt - okCnt) : 0;
 		uint8_t minMcs = (failCnt * 2 > txCnt) ? 0 : 2;
@@ -1276,6 +1302,96 @@ void ItlRtl8188E::updateRateAndGain(void)
 	}
 }
 
+void ItlRtl8188E::softRecover(const char *reason, bool resetChip)
+{
+	char msg[160];
+
+	fAutoRecoverCnt++;
+	fBcnMissSec = 0;
+	fScanDeadSec = 0;
+	fTxHangSec = 0;
+	fTxDeadSec = 0;
+	fRecoverCooldown = 15;
+
+	snprintf(msg, sizeof(msg),
+	    "%s#%u bcn=%u rxd=%u txd=%u inf=%d rxu=%d mcs=%u rssi=%d",
+	    reason ? reason : "unk", (unsigned)fAutoRecoverCnt,
+	    (unsigned)fBssBcnRx, (unsigned)fRxData, (unsigned)fTxData,
+	    (int)fChip.usb.txInFlight(), (int)fChip.usb.rxActive(),
+	    (unsigned)fTxMcs, (int)fAvgRssi);
+	setDiag("RTL8188E-last-drop", msg);
+	IOLog(LOGP "auto-recover: %s (resetChip=%d)\n", msg, resetChip ? 1 : 0);
+
+	if (!fEnabled || !fIfAttached)
+		return;
+
+	if (resetChip && fChip.usb.isDeviceAlive()) {
+		fRxRunning = false;
+		if (fScanTo)
+			timeout_del(&fScanTo);
+		if (fBulkReady) {
+			fChip.usb.setTxDoneCb(nullptr, nullptr);
+			fChip.usb.setRxCallback(nullptr, nullptr);
+			fChip.usb.setKickCb(nullptr, nullptr);
+			fChip.usb.bulkClose();
+			fBulkReady = false;
+		}
+		if (fRxTimer)
+			fRxTimer->cancelTimeout();
+		if (fTxTimer)
+			fTxTimer->cancelTimeout();
+		rxQueueFree();
+		if (fChipReady) {
+			fChip.usb.resetFailures();
+			rtwn_flow_radio_off_8188e(halRead, halWrite, this);
+			fChipReady = false;
+		}
+		if (initChip() != 0) {
+			IOLog(LOGP "auto-recover: initChip gagal\n");
+			return;
+		}
+		if (!fInterface || !fChip.usb.bulkOpen(fInterface, true)) {
+			IOLog(LOGP "auto-recover: bulkOpen gagal\n");
+			return;
+		}
+		fRxRunning = true;
+		fChip.usb.setTxDoneCb(txDoneHook, this);
+		fChip.usb.setRxCallback(rxCb, this);
+		fChip.usb.setKickCb(kickCb, this);
+		if (!fChip.usb.bulkQueueRx(32)) {
+			IOLog(LOGP "auto-recover: bulkQueueRx gagal\n");
+			fRxRunning = false;
+			fChip.usb.setTxDoneCb(nullptr, nullptr);
+			fChip.usb.setRxCallback(nullptr, nullptr);
+			fChip.usb.setKickCb(nullptr, nullptr);
+			fChip.usb.bulkClose();
+			return;
+		}
+		fBulkReady = true;
+		for (int i = 0; i < IEEE80211_ADDR_LEN; i++) {
+			uint8_t b = fIc.ic_myaddr[i];
+			halWrite(this, R92C_MACID + i, &b, 1);
+			fMac[i] = b;
+			fChip.macaddr[i] = b;
+		}
+	}
+
+	struct _ifnet *ifp = &fIc.ic_if;
+	if (ifp->if_snd.queue) {
+		ifq_clr_oactive(&ifp->if_snd);
+		if (ifp->iface)
+			ifp->iface->signalOutputThread();
+	}
+	fIc.ic_flags &= ~IEEE80211_F_BGSCAN;
+	fIc.ic_wcl_scan_requested = false;
+	if (fIc.ic_state != IEEE80211_S_SCAN) {
+		ieee80211_new_state(&fIc, IEEE80211_S_SCAN, -1);
+	} else {
+		fScanning = false;
+		ieee80211_begin_scan(&fIc.ic_if);
+	}
+}
+
 void ItlRtl8188E::watchdogCb(struct _ifnet *ifp)
 {
 	ItlRtl8188E *me = ifp ? (ItlRtl8188E *)ifp->if_softc : nullptr;
@@ -1288,9 +1404,72 @@ void ItlRtl8188E::watchdogCb(struct _ifnet *ifp)
 	if (ifp)
 		ieee80211_watchdog(ifp);
 
-	/* Satu kali per detik: adaptasi MCS/RX gain dan publikasi stats ke ioreg. */
+	/* Satu kali per detik: adaptasi MCS/RX gain, deteksi link mati diam-diam, dan publikasi stats. */
 	if (me) {
+		if (ifp && ifp->if_snd.queue && ifq_is_oactive(&ifp->if_snd) &&
+		    !me->fChip.usb.txBusy()) {
+			ifq_clr_oactive(&ifp->if_snd);
+			if (!ifq_empty(&ifp->if_snd))
+				me->txStart(ifp);
+			if (!ifq_is_oactive(&ifp->if_snd) && ifp->iface)
+				ifp->iface->signalOutputThread();
+		}
 		me->updateRateAndGain();
+
+		if (me->fRecoverCooldown > 0)
+			me->fRecoverCooldown--;
+
+		if (me->fEnabled && me->fChipReady && me->fBulkReady &&
+		    me->fIc.ic_state == IEEE80211_S_RUN && me->fIc.ic_bss) {
+			me->fScanDeadSec = 0;
+			me->fLastRxMgmtSnap = me->fRxMgmt;
+			if (me->fBssBcnRx != me->fLastBssBcnRx ||
+			    me->fRxData != me->fLastRxDataSnap) {
+				me->fBcnMissSec = 0;
+			} else if (me->fBcnMissSec < 255) {
+				me->fBcnMissSec++;
+			}
+			me->fLastBssBcnRx = me->fBssBcnRx;
+			me->fLastRxDataSnap = me->fRxData;
+
+			if (me->fChip.usb.txBusy() &&
+			    me->fTxOk == me->fLastTxOkSnap) {
+				if (me->fTxHangSec < 255)
+					me->fTxHangSec++;
+			} else {
+				me->fTxHangSec = 0;
+			}
+			me->fLastTxOkSnap = me->fTxOk;
+
+			if (me->fRecoverCooldown == 0) {
+				if (me->fTxHangSec >= 5) {
+					me->softRecover("tx-hang", true);
+				} else if (me->fBcnMissSec >= 10) {
+					me->softRecover("bcn-miss", true);
+				} else if (me->fTxDeadSec >= 5) {
+					me->softRecover("tx-dead", false);
+				}
+			}
+		} else if (me->fEnabled && me->fChipReady && me->fBulkReady &&
+		    me->fIc.ic_state == IEEE80211_S_SCAN) {
+			me->fBcnMissSec = 0;
+			me->fTxHangSec = 0;
+			me->fTxDeadSec = 0;
+			if (me->fRxMgmt != me->fLastRxMgmtSnap) {
+				me->fScanDeadSec = 0;
+			} else if (me->fScanDeadSec < 255) {
+				me->fScanDeadSec++;
+			}
+			me->fLastRxMgmtSnap = me->fRxMgmt;
+			if (me->fScanDeadSec >= 6 && me->fRecoverCooldown == 0) {
+				me->softRecover("scan-dead", true);
+			}
+		} else {
+			me->fBcnMissSec = 0;
+			me->fScanDeadSec = 0;
+			me->fTxHangSec = 0;
+			me->fTxDeadSec = 0;
+		}
 		me->publishStats();
 	}
 }
@@ -1709,6 +1888,14 @@ void ItlRtl8188E::txTimerAction(IOTimerEventSource *timer)
 		if (!ifq_empty(&ifp->if_snd)) {
 			txStart(ifp);
 		}
+		/*
+		 * Wajib bangunkan output thread IONetworkInterface/Skywalk setelah
+		 * outputStart() sebelumnya mengembalikan kIOReturnNoResources; tanpa ini
+		 * antrean TX en2 bisa macet permanen (fq_detect_dequeue_stall).
+		 */
+		if (!ifq_is_oactive(&ifp->if_snd) && ifp->iface) {
+			ifp->iface->signalOutputThread();
+		}
 	}
 }
 
@@ -1935,19 +2122,21 @@ rxSlotOk(const uint8_t *buf, uint32_t len, uint32_t off)
 {
 	rtwn_usb_rxinfo_t info;
 	const struct ieee80211_frame *wh;
-	uint32_t foff, dw3;
+	uint32_t foff, dw0, dw3;
 	uint8_t type, rpt_sel;
 
 	if (off + RTWN_USB_RX_DESC_SIZE > len)
 		return false;
 	if (!rtwn_usb_parse_rx_desc(buf + off, len - off, &info))
 		return false;
+	dw0 = rxDescDw(buf, off, 0);
 	dw3 = rxDescDw(buf, off, 3);
 	rpt_sel = (uint8_t)((dw3 >> 14) & 0x03);
 	if (rpt_sel == 1)
-		return info.pktlen == 8 && info.infosz == 0;
+		return (dw0 & 0x3fffu) == 8 && (dw0 & 0x070fc000u) == 0;
 	if (rpt_sel != 0)
-		return info.pktlen > 0 && info.pktlen <= 512 && info.infosz == 0;
+		return (dw0 & 0x070fc000u) == 0 &&
+		    info.pktlen > 0 && info.pktlen <= 512 && info.infosz == 0;
 	if (info.infosz > 32)
 		return false;
 	if (info.pktlen < sizeof(struct ieee80211_frame_min) ||
@@ -1973,8 +2162,17 @@ void ItlRtl8188E::handleRx(const uint8_t *buf, uint32_t len, struct mbuf_list *m
 {
 	struct _ifnet *ifp = &fIc.ic_if;
 	uint32_t off = 0;
+	uint32_t npkts = 0;
+	uint32_t subIdx = 0;
+
+	if (len >= RTWN_USB_RX_DESC_SIZE) {
+		npkts = (rxDescDw(buf, 0, 2) >> 16) & 0xffu;
+	}
 
 	while (off + RTWN_USB_RX_DESC_SIZE <= len) {
+		if (npkts > 0 && subIdx >= npkts)
+			break;
+		subIdx++;
 		rtwn_usb_rxinfo_t info;
 		uint32_t flen, foff, dw3, rawLen, s4, s8, s128, next;
 		struct ieee80211_frame *wh;
@@ -2180,8 +2378,14 @@ void ItlRtl8188E::handleRx(const uint8_t *buf, uint32_t len, struct mbuf_list *m
 					fRxAssocResp++;
 					IOLog(LOGP "RX assoc resp (len %u)\n",
 					    (unsigned)flen);
-				} else if (sub != IEEE80211_FC0_SUBTYPE_BEACON &&
-				    sub != IEEE80211_FC0_SUBTYPE_PROBE_RESP) {
+				} else if (sub == IEEE80211_FC0_SUBTYPE_BEACON) {
+					if (fIc.ic_state == IEEE80211_S_RUN &&
+					    fIc.ic_bss &&
+					    IEEE80211_ADDR_EQ(wh->i_addr2,
+					    fIc.ic_bss->ni_bssid)) {
+						fBssBcnRx++;
+					}
+				} else if (sub != IEEE80211_FC0_SUBTYPE_PROBE_RESP) {
 					IOLog(LOGP "RX mgmt sub=%02x len=%u\n",
 					    sub, (unsigned)flen);
 				}

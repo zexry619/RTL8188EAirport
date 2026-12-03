@@ -143,8 +143,20 @@ public:
 	uint8_t      fRaSuccessStreak;	/* hitungan jendela sukses berturut-turut */
 	int32_t      fAvgRssi;		/* EMA RSSI dBm untuk kontrol penguatan RX (DIG) */
 	uint8_t      fCurRxGain;	/* nilai register IGI (0xc50) aktif */
+	uint32_t     fBssBcnRx;		/* beacon dari BSSID aktif saat RUN */
+	uint32_t     fLastBssBcnRx;	/* snapshot fBssBcnRx 1 detik lalu */
+	uint32_t     fLastRxDataSnap;	/* snapshot fRxData 1 detik lalu */
+	uint32_t     fLastRxMgmtSnap;	/* snapshot fRxMgmt 1 detik lalu (deteksi scan bisu pasca-wake) */
+	uint32_t     fLastTxOkSnap;	/* snapshot fTxOk 1 detik lalu */
+	uint8_t      fBcnMissSec;	/* detik berturut tanpa beacon & tanpa RX data */
+	uint8_t      fScanDeadSec;	/* detik berturut di S_SCAN dengan 0 RX mgmt/beacon */
+	uint8_t      fTxHangSec;	/* detik berturut TX USB penuh & macet */
+	uint8_t      fTxDeadSec;	/* detik berturut semua sampel TX gagal ACK */
+	uint8_t      fRecoverCooldown;	/* cooldown (detik) antar auto-recovery */
+	uint32_t     fAutoRecoverCnt;	/* total auto-recovery link/chip */
 	void         applyRsnVariant(uint32_t attempt);
 	void         updateRateAndGain(void);
+	void         softRecover(const char *reason, bool resetChip);
 	/*
 	 * Setara rtwn_updateslot() + INIRTS_RATE_SEL di OpenBSD.
 	 * Slot time menentukan DIFS/backoff; kalau tidak cocok dengan AP,

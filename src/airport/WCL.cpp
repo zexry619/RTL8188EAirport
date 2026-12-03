@@ -800,6 +800,23 @@ void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
             instance->postMessage(this, AirportWCL::FirstBeacon, &fbEvent, sizeof(fbEvent), true);
         }
         finishWCLJoin(0, 0, kIOReturnSuccess);
+    } else if (up && !wclLinkIndicated &&
+               (joinBSSID[0] | joinBSSID[1] | joinBSSID[2] |
+                joinBSSID[3] | joinBSSID[4] | joinBSSID[5]) != 0) {
+        /*
+         * Auto-reconnect internal (mis. pasca softRecover/bcn-miss) tidak lewat
+         * startWCLJoin(), sehingga joinPending == false. Wajib kirim ulang
+         * LinkStatus(up=1) ke airportd agar macOS tidak mengira Wi-Fi tetap putus.
+         */
+        AirportWCL::LinkStatusEvent link = {};
+        memcpy(link.bssid, joinBSSID, sizeof(link.bssid));
+        link.up = 1;
+        link.reason = 255;
+        wclLinkIndicated = true;
+        wclBssValid = true;
+        gWclLink++;
+        publishWclStats(this);
+        instance->postMessage(this, AirportWCL::LinkStatus, &link, sizeof(link), true);
     }
     updateWCLLinkQuality(true);
 }
